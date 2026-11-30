@@ -22,7 +22,7 @@ MODEL_PATH = os.path.join(BASE_DIR, "learning_models", "modele_lgbm.pkl")
 DATA_PATH = os.path.join(BASE_DIR, "df_home_credit.pkl")
 FRONTEND_PATH = os.path.join(os.path.dirname(__file__), "..", "frontend", "index.html")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/scoring")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg2://postgres:postgres@localhost:5432/scoring")
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
@@ -80,6 +80,8 @@ class UserCreate(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str
+    is_admin: bool = False
+    username: str = ""
 
 class PasswordChange(BaseModel):
     old_password: str
@@ -110,14 +112,17 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     
     with engine.connect() as conn:
         result = conn.execute(
-            text("SELECT username, is_admin FROM users WHERE username = :username"),
+            text("SELECT username, role FROM users WHERE username = :username"),
             {"username": username}
         ).fetchone()
     
     if result is None:
         raise HTTPException(status_code=401, detail="Utilisateur non trouvé")
     
-    return {"username": result[0], "is_admin": result[1]}
+    return {
+        "username": result[0],
+        "is_admin": result[1] == "admin" if result[1] else False
+    }
 
 def require_admin(user = Depends(get_current_user)):
     if not user.get("is_admin"):
@@ -139,36 +144,35 @@ def register(user: UserCreate):
     try:
         with engine.connect() as conn:
             conn.execute(
-                text("INSERT INTO users (username, hashed_password, is_admin) VALUES (:username, :password, false)"),
+                text("INSERT INTO users (username, hashed_password, role) VALUES (:username, :password, 'user')"),
                 {"username": user.username, "password": hashed}
             )
             conn.commit()
         return {"message": "Utilisateur créé"}
-    except Exception:
+    except Exception as e:
+        print(f"Erreur register: {e}")
         raise HTTPException(status_code=400, detail="Nom d'utilisateur déjà utilisé")
 
 @app.post("/login", response_model=Token)
 def login(user: UserCreate):
     with engine.connect() as conn:
         result = conn.execute(
-            text("SELECT hashed_password FROM users WHERE username = :username"),
+            text("SELECT hashed_password, role FROM users WHERE username = :username"),
             {"username": user.username}
         ).fetchone()
-    
-    print(f"=== LOGIN DEBUG ===")
-    print(f"Username: {user.username}")
-    print(f"User found: {result is not None}")
-    if result:
-        print(f"Hash exists: {result[0] is not None}")
-        print(f"Hash start: {str(result[0])[:30]}...")
-        print(f"Password verify: {verify_password(user.password, result[0])}")
-    print(f"===================")
     
     if not result or not verify_password(user.password, result[0]):
         raise HTTPException(status_code=401, detail="Identifiants incorrects")
     
-    access_token = create_access_token(data={"sub": user.username})
-    return {"access_token": access_token, "token_type": "bearer"}
+    is_admin = result[1] == "admin" if result[1] else False
+    access_token = create_access_token(data={"sub": user.username, "role": result[1] or "user"})
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "is_admin": is_admin,
+        "username": user.username
+    }
 
 @app.post("/change-password")
 def change_password(data: PasswordChange, user=Depends(get_current_user)):
@@ -233,7 +237,7 @@ def predict(request: PredictionRequest, user=Depends(get_current_user)):
     else:
         raise HTTPException(status_code=400, detail="Fournir soit client_id, soit features")
 
-# Temps d'inférence
+    # Temps d'inférence
     start_inference = time.perf_counter()
     try:
         proba = float(model.predict_proba(X)[0, 1])
